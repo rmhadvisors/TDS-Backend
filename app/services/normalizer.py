@@ -79,12 +79,26 @@ def get_tds_context() -> Optional[TDSContext]:
 # =============================================================================
 # Generic helpers
 # =============================================================================
+_LOWER_MAP_LAST: list = [None, None, 0]  # the last dict looked up, its lower-cased map, its size (same entry read many times in a row)
+
+
 def _get_first_key(d: Dict[str, Any], keys: List[str]) -> Optional[Any]:
     """Helper to find first matching key in dictionary case-insensitively."""
-    lower_map = {k.lower(): v for k, v in d.items()}
+    lower_map = None  # built only when a key is not found as written (it costs a pass over every key)
     for k in keys:
-        if k.lower() in lower_map and lower_map[k.lower()] is not None:
-            return lower_map[k.lower()]
+        v = d.get(k)
+        if v is not None:
+            return v
+        if lower_map is None:
+            last = _LOWER_MAP_LAST
+            if last[0] is d and last[2] == len(d):
+                lower_map = last[1]
+            else:
+                lower_map = {dk.lower(): dv for dk, dv in d.items()}
+                _LOWER_MAP_LAST[:] = [d, lower_map, len(d)]
+        v = lower_map.get(k.lower())
+        if v is not None:
+            return v
     return None
 
 

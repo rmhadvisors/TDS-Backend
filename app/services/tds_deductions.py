@@ -407,7 +407,7 @@ def extract_booked_deductions(
     deposits = _index_tds_deposits(transactions if tds_deposits is None else tds_deposits, ctx)
     narrations = _index_narrations(transactions if tds_deposits is None else tds_deposits)
     linked: set = set()
-    month_bills = _index_bills_by_party_month(transactions, ctx)
+    month_bills = None  # built on first need: it scans every voucher
     JOURNAL_REVIEW_NOTES.clear()
     seen = set()
     for tx in transactions:
@@ -509,6 +509,8 @@ def extract_booked_deductions(
                             if fitted != d_sec:
                                 d_sec, names = fitted, []
                 if not bills and not sec and booked > 0 and _category(name, ctx) != "CAPITAL":
+                    if month_bills is None:
+                        month_bills = _cached_month_bills(transactions, ctx)
                     hit = _match_month_bills(month_bills.get(_bare(name), {}), tx.date or "", share)
                     if hit:
                         # a journal with only Party + TDS books the TDS of the party's bills: report the bills, not
@@ -553,6 +555,18 @@ def extract_booked_deductions(
 JOURNAL_REVIEW_NOTES: List[dict] = []
 
 _RATE_SECTION = {Decimal("0.1"): "194Q", Decimal("1"): "194C", Decimal("2"): "194C", Decimal("5"): "194H", Decimal("10"): "194J"}
+
+
+_MONTH_BILLS_CACHE: dict = {}
+
+
+def _cached_month_bills(transactions: List[NormalizedTransaction], ctx: Optional[TDSContext]) -> Dict[str, Dict[str, list]]:
+    """_index_bills_by_party_month, reused while the same vouchers are processed again (the engine runs more than once per report)."""
+    key = (len(transactions), id(transactions[0]) if transactions else 0, id(transactions[-1]) if transactions else 0, id(ctx))
+    if key not in _MONTH_BILLS_CACHE:
+        _MONTH_BILLS_CACHE.clear()
+        _MONTH_BILLS_CACHE[key] = _index_bills_by_party_month(transactions, ctx)
+    return _MONTH_BILLS_CACHE[key]
 
 
 def _index_bills_by_party_month(transactions: Iterable[NormalizedTransaction], ctx: Optional[TDSContext]) -> Dict[str, Dict[str, list]]:
