@@ -2271,6 +2271,16 @@ def _build_review_points_sheet(
             review_rows.append((item_no, *finding))
             item_no += 1
 
+    # 4. "Dr Party / Cr TDS" journals that do not tie exactly to the party's bills they were spread over
+    from app.services.tds_deductions import JOURNAL_REVIEW_NOTES
+    for n in JOURNAL_REVIEW_NOTES:
+        review_rows.append((
+            item_no, "TDS JV MISMATCH", f"JV {n['voucher']} ({n['date']})", n["party"], n["section"], f"{n['tds']:,.2f}",
+            (lambda d: f"JV TDS Rs {n['tds']:,.0f} vs Rs {n['due']:,.0f} due on {n['bills']} bill(s) of {n['month']} "
+                       f"(Rs {n['base']:,.0f} @ {n['rate']}%). {'Excess' if d > 0 else 'Short'} Rs {abs(d):,.0f}. " + (f"Matches bill {n['bill']} - {'counted twice' if d > 0 else 'left out of JV'}?" if n.get('bill') else "Check JV in Tally."))(n['tds'] - n['due'])
+        ))
+        item_no += 1
+
     # Populate table
     row_idx = 4
     for item in review_rows:
@@ -2333,6 +2343,56 @@ def _build_review_points_sheet(
     return ws
 
 
+def _section_sheets_from_working(wb: openpyxl.Workbook, ws_working: Any) -> List[Any]:
+    """One sheet per section ("194C", "194Q", ...) holding that section's rows of the TDS Working, same columns and
+    formulas (re-pointed to the row they land on), with a total row."""
+    from copy import copy
+    sec_col = 14                                                  # "Section"
+    rows_by_sec: Dict[str, List[int]] = defaultdict(list)
+    for r in range(3, ws_working.max_row + 1):
+        sec = ws_working.cell(row=r, column=sec_col).value
+        if sec and ws_working.cell(row=r, column=2).value:
+            rows_by_sec[str(sec)].append(r)
+    ncol = ws_working.max_column
+    title = str(ws_working["A1"].value or "")
+    out = []
+    for sec in sorted(rows_by_sec, key=lambda x: (x == "Not Specified", x)):
+        ws = wb.create_sheet(title=re.sub(r"[\/*?:\[\]]", "", sec)[:31])
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncol)
+        ws["A1"] = title.replace("TDS WORKING", f"SECTION {sec.upper()}")
+        for c in range(1, ncol + 1):
+            for r in (1, 2):
+                src = ws_working.cell(row=r, column=c)
+                dst = ws.cell(row=r, column=c)
+                if r == 2:
+                    dst.value = src.value
+                dst._style = copy(src._style)
+            letter = get_column_letter(c)
+            ws.column_dimensions[letter].width = ws_working.column_dimensions[letter].width
+        ws.row_dimensions[1].height = ws_working.row_dimensions[1].height
+        ws.row_dimensions[2].height = ws_working.row_dimensions[2].height
+        new_r = 3
+        for src_r in rows_by_sec[sec]:
+            for c in range(1, ncol + 1):
+                src = ws_working.cell(row=src_r, column=c)
+                v = src.value
+                if isinstance(v, str) and v.startswith("="):
+                    v = re.sub(r"(?<![A-Z])([A-Z]{1,2})" + str(src_r) + r"(?!\d)", lambda m: f"{m.group(1)}{new_r}", v)
+                dst = ws.cell(row=new_r, column=c, value=v)
+                dst._style = copy(src._style)
+            new_r += 1
+        ws.cell(row=new_r, column=4, value="Total").font = Font(bold=True)
+        for c in (7, 9, 11, 12, 13):                              # amount, TDS, interest, TDS+int, diff
+            L = get_column_letter(c)
+            cell = ws.cell(row=new_r, column=c, value=f"=SUM({L}3:{L}{new_r - 1})")
+            cell.font = Font(bold=True)
+            cell.number_format = ws_working.cell(row=rows_by_sec[sec][0], column=c).number_format
+        ws.freeze_panes = "A3"
+        ws.auto_filter.ref = f"A2:{get_column_letter(ncol)}{new_r - 1}"
+        out.append(ws)
+    return out
+
+
 def generate_excel_report(
     summary: ComparisonSummarySchema,
     reconciliation: ReconciliationResult,
@@ -2345,6 +2405,7 @@ def generate_excel_report(
     report_format: Optional[str] = None,
     tds_rows: str = "bill",
     all_transactions: Optional[List[Any]] = None,
+    working_only: bool = False,
 ) -> bytes:
     """
     Generates a full Excel comparison, TDS Working/Summary, and Form 26Q Section-wise Monthly reporting suite.
@@ -2354,6 +2415,7 @@ def generate_excel_report(
     3. Section Sheets: 194A, 194C, 194J, 194Q, 194T, Section Not Specified with monthly banners and totals.
     4. Review Points: Actionable audit observations, rate checks, deduplication & statutory notes.
     5-13. Reconciliation & Audit Sheets: Reconciliation Overview, Party-wise Summary, Deleted, Backdated, New Month, Modified, Recreated, Unresolved, Master Changes.
+    working_only: no filed data was given - only TDS Summary, TDS Working, one sheet per section and Review Points.
     Returns bytes content of the workbook.
     """
     wb = openpyxl.Workbook()
@@ -3386,7 +3448,13 @@ def generate_excel_report(
     # Reorder sheets:
     # If Form 26Q format is explicitly requested, place Form 26Q sheets first.
     # Otherwise, strictly output the 12-sheet TDS_Change_Comparison_Reportmk4 format!
-    if report_format in ("form26q", "sectionwise"):
+    if working_only:
+        keep = [ws_tds_summary, ws_tds_working] + _section_sheets_from_working(wb, ws_tds_working) + [ws_review_points]
+        for s_ in [s_ for s_ in wb.worksheets if s_ not in keep]:
+            wb.remove(s_)
+        wb._sheets = keep
+        wb.active = ws_tds_summary
+    elif report_format in ("form26q", "sectionwise"):
         wb._sheets = [ws_sec_summary, ws_all_tx] + section_sheets + [ws_review_points] + [
             s for s in wb.worksheets if s not in (ws_sec_summary, ws_all_tx, ws_review_points) and s not in section_sheets
         ]

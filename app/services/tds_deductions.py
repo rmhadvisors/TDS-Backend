@@ -407,6 +407,8 @@ def extract_booked_deductions(
     deposits = _index_tds_deposits(transactions if tds_deposits is None else tds_deposits, ctx)
     narrations = _index_narrations(transactions if tds_deposits is None else tds_deposits)
     linked: set = set()
+    month_bills = _index_bills_by_party_month(transactions, ctx)
+    JOURNAL_REVIEW_NOTES.clear()
     seen = set()
     for tx in transactions:
         if tx is None or tx.guid in seen or tx.is_optional or tx.is_cancelled:
@@ -506,6 +508,31 @@ def extract_booked_deductions(
                                                            min(b.tx.date or "" for b in bills), tx.date or "")
                             if fitted != d_sec:
                                 d_sec, names = fitted, []
+                if not bills and not sec and booked > 0 and _category(name, ctx) != "CAPITAL":
+                    hit = _match_month_bills(month_bills.get(_bare(name), {}), tx.date or "", share)
+                    if hit:
+                        # a journal with only Party + TDS books the TDS of the party's bills: report the bills, not
+                        # the journal; when it does not tie to them exactly, the difference goes to Review Points
+                        m_bills, m_rate, exact = hit
+                        base = sum((amt for _, amt in m_bills), _ZERO)
+                        b_sec = _section_for_rate(m_bills[-1][0], m_rate, ctx, share, base)
+                        for bill, amt in m_bills:
+                            out.append(BookedDeduction(
+                                section=b_sec, date=bill.date, deductee=_display_name(name, ctx), pan=pan,
+                                gross=amt.quantize(Decimal("0.01")), rate=m_rate,
+                                tds=((share * amt / base) if exact else (amt * m_rate / Decimal("100"))).quantize(Decimal("0.01")),
+                                voucher_numbers=[bill.voucher_number or ""], guids=[bill.guid], ledger=tds_ledger,
+                                entries=[_entry_of(bill)],
+                            ))
+                        if not exact:
+                            JOURNAL_REVIEW_NOTES.append({
+                                "voucher": tx.voucher_number or "", "date": tx.date or "", "party": _display_name(name, ctx),
+                                "section": b_sec, "tds": share, "due": (base * m_rate / Decimal("100")).quantize(Decimal("1")),
+                                "base": base, "rate": m_rate, "month": (m_bills[-1][0].date or "")[:7], "bills": len(m_bills),
+                                # a bill whose TDS is the difference: the one the journal left out / counted twice
+                                "bill": next((b.voucher_number for b, amt in m_bills if abs(abs(share - base * m_rate / Decimal("100"))
+                                              - amt * m_rate / Decimal("100")) <= Decimal("1")), "")})
+                        continue
                 if not bills:
                     if not d_sec:
                         d_sec, names = _section_without_bill(name, party_bills, tx, ctx, share)
@@ -520,6 +547,92 @@ def extract_booked_deductions(
                     entries=[_entry_of(tx)] + [_entry_of(b.tx) for b in bills], unresolved_names=list(names),
                 ))
     return out
+
+
+# Journals with only Party + TDS whose amount did not tie exactly to the bills they were spread over (last run).
+JOURNAL_REVIEW_NOTES: List[dict] = []
+
+_RATE_SECTION = {Decimal("0.1"): "194Q", Decimal("1"): "194C", Decimal("2"): "194C", Decimal("5"): "194H", Decimal("10"): "194J"}
+
+
+def _index_bills_by_party_month(transactions: Iterable[NormalizedTransaction], ctx: Optional[TDSContext]) -> Dict[str, Dict[str, list]]:
+    """party -> month -> [(bill, amount ex-GST, part above Rs 50 lakh for goods)] of bills with no TDS line."""
+    out: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    if ctx is None or not ctx.has_group_data:
+        return out
+    taxable = taxable_194q_by_bill(transactions, ctx)
+    seen = set()
+    for tx in transactions:
+        if tx is None or tx.guid in seen or tx.is_optional or tx.is_cancelled:
+            continue
+        seen.add(tx.guid)
+        if any(_section_of(l, ctx) is not None for l in tx.ledgers):
+            continue
+        cost = [l for l in tx.ledgers if l.is_debit and l.amount and _category(l.ledger_name, ctx) in COST_CATEGORIES
+                and not _is_duty_or_round_off(l.ledger_name, ctx)]
+        credited = [l for l in tx.ledgers if l.is_credit and l.amount and _category(l.ledger_name, ctx) not in _MONEY_CATS
+                    and _category(l.ledger_name, ctx) not in COST_CATEGORIES and not _is_duty_or_round_off(l.ledger_name, ctx)]
+        if not cost or not credited:
+            continue
+        payee = max(credited, key=lambda l: l.amount).ledger_name
+        out[_bare(payee)][(tx.date or "")[:7]].append((tx, sum((l.amount for l in cost), _ZERO), taxable.get(tx.guid)))
+    return out
+
+
+def _prev_month(ym: str) -> str:
+    y, m = int(ym[:4]), int(ym[5:7])
+    return f"{y - (m == 1)}-{(m - 2) % 12 + 1:02d}"
+
+
+def _match_month_bills(by_month: Dict[str, list], journal_date: str, tds: Decimal) -> Optional[Tuple[List[Tuple[NormalizedTransaction, Decimal]], Decimal, bool]]:
+    """The bills a "Dr Party / Cr TDS" journal (no bill of its own) was worked out on: the party's bills of the
+    journal's month, else of the month before, whose amount (or, for goods, the part above Rs 50 lakh) at a
+    standard rate gives the TDS -> ([(bill, amount)], rate, True). When none ties exactly, the journal's month's
+    bills (else the month before) at the standard rate nearest the one booked -> (..., False). Else None."""
+    if not journal_date or not by_month:
+        return None
+    months = [ym for ym in (journal_date[:7], _prev_month(journal_date[:7])) if by_month.get(ym)]
+    for ym in months:
+        bills = by_month[ym]
+        tol = max(Decimal("1"), Decimal("0.5") * len(bills))
+        for i in (1, 2):                                  # bill amount, else the part above Rs 50 lakh (goods)
+            if any(b[i] is None for b in bills) and i == 2:
+                continue
+            base = sum((b[i] for b in bills), _ZERO)
+            if base <= _ZERO:
+                continue
+            for r in _STANDARD_RATES:
+                if abs(base * r / Decimal("100") - tds) <= tol:
+                    return [(b[0], b[i]) for b in bills if b[i] > _ZERO], r, True
+    for ym in months[:1]:
+        bills = by_month[ym]
+        base = sum((b[1] for b in bills), _ZERO)
+        if base <= _ZERO:
+            continue
+        booked_rate = tds * Decimal("100") / base
+        r = min(_STANDARD_RATES, key=lambda x: abs(booked_rate / x - 1))
+        if abs(booked_rate / r - 1) <= Decimal("0.35"):
+            return [(b[0], b[1]) for b in bills], r, False
+    return None
+
+
+def _section_for_rate(bill: NormalizedTransaction, rate: Decimal, ctx: Optional[TDSContext], tds: Decimal, base: Decimal) -> str:
+    """Section of TDS booked at `rate` on a bill: what the bill names, if that section is deducted at that rate,
+    else the section usually deducted at that rate."""
+    if rate == Decimal("0.1"):
+        return "194Q"
+    sec, _ = _section_from_bill(bill, ctx, tds, base)
+    rule = get_statutory_rule_by_section(sec) if sec != "Not Specified" else None
+    if rule and sec != "194Q":
+        rates = set()
+        for s_ in (rule.rate_company_firm, rule.rate_individual_huf):
+            try:
+                rates.add(Decimal(str(s_).rstrip("%")))
+            except ArithmeticError:
+                pass
+        if rate in rates:
+            return sec
+    return _RATE_SECTION.get(rate, sec)
 
 
 def _voucher_level_deduction(tx: NormalizedTransaction, ctx: Optional[TDSContext], pan_of: Callable[[str, NormalizedTransaction], str]) -> BookedDeduction:
@@ -597,6 +710,7 @@ def find_194q_not_deducted(
     TDS due and the shortfall.
     """
     bill_guids: set = set()
+    reported = {g for d in booked for g in d.guids}
     candidates: List[Tuple[NormalizedTransaction, str, Decimal]] = []
     for tx, seller, goods, taxable in _goods_bills_194q(transactions, ctx):
         bill_guids.add(tx.guid)
@@ -604,6 +718,8 @@ def find_194q_not_deducted(
             continue
         if any(l.is_credit and _section_of(l, ctx) is not None for l in tx.ledgers):
             continue                              # TDS booked on the bill itself
+        if tx.guid in reported:
+            continue                              # TDS booked by a journal against this bill
         if taxable > _ZERO:
             candidates.append((tx, seller, taxable))
 

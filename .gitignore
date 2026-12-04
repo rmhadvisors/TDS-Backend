@@ -10,6 +10,7 @@ originalData/
 changedData/
 newInput/
 correctOutput/
+input/
 output/
 test/baselines/
 *.xlsx

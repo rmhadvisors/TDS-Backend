@@ -78,7 +78,7 @@ async def _read_upload(upload: UploadFile) -> bytes:
 
 @router.post("/compare", response_model=ComparisonResponse)
 async def compare_snapshots(
-    transactions_old: UploadFile = File(..., description="Original Transactions JSON"),
+    transactions_old: Optional[UploadFile] = File(None, description="Original Transactions JSON. Leave out for a TDS working of the current data only (TDS Summary, TDS Working, section sheets, Review Points)"),
     master_new: UploadFile = File(..., description="Latest Master JSON (used for both snapshots unless master_old is given)"),
     transactions_new: UploadFile = File(..., description="Updated Transactions JSON"),
     party_name: Optional[str] = Form(None, description="Optional Party Name"),
@@ -94,7 +94,8 @@ async def compare_snapshots(
     # stands in for the original too - one large file less to upload and parse.
     try:
         content_m_old = await _read_upload(master_old) if master_old is not None else None
-        content_t_old = await _read_upload(transactions_old)
+        working_only = transactions_old is None
+        content_t_old = await _read_upload(transactions_old) if not working_only else None
         content_m_new = await _read_upload(master_new)
         content_t_new = await _read_upload(transactions_new)
     except Exception as e:
@@ -106,9 +107,10 @@ async def compare_snapshots(
     # 2. Parse & Extract
     try:
         raw_m_old = validate_and_extract_masters(content_m_old) if content_m_old is not None else []
-        raw_t_old = validate_and_extract_transactions(content_t_old)
         raw_m_new = validate_and_extract_masters(content_m_new)
         raw_t_new = validate_and_extract_transactions(content_t_new)
+        # no filed data: the current data stands in for it, so nothing shows as changed
+        raw_t_old = raw_t_new if working_only else validate_and_extract_transactions(content_t_old)
     except ValidationError as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -163,7 +165,7 @@ async def compare_snapshots(
     # All four files must come from the same party (Tally company)
     mismatch = find_company_mismatch(
         ([("Original Master JSON", (m.guid for m in norm_m_old))] if original_master_given else []) + [
-        ("Original Transaction JSON", (t.guid for t in norm_t_old)),
+        *([] if working_only else [("Original Transaction JSON", (t.guid for t in norm_t_old))]),
         ("Updated Master JSON", (m.guid for m in norm_m_new)),
         ("Updated Transaction JSON", (t.guid for t in norm_t_new)),
     ])
@@ -254,6 +256,7 @@ async def compare_snapshots(
         masters=all_masters,
         tds_rows="month" if (tds_rows or "").strip().lower() == "month" else "bill",
         all_transactions=all_t_working,
+        working_only=working_only,
     )
 
     download_id = str(uuid.uuid4())
